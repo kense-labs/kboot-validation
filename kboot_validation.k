@@ -177,17 +177,71 @@ fn looks_like_obfuscated_ip(host: const u8[:]) -> bool {
     return all_digits;
 }
 
-// ARM64 NEON SIMD-accelerated validators (kboot_validation.build; portable scalar fallback on non-ARM64)
-extern fn val_email_trimmed_raw(s: const u8[:]) -> i32 = "kboot_val_email_trimmed";
-extern fn val_slug_trimmed_raw(s: const u8[:]) -> i32 = "kboot_val_slug_trimmed";
-extern fn val_public_url_trimmed_raw(s: const u8[:]) -> i32 = "kboot_val_public_url_trimmed";
-
+// Pure-K RFC email, slug, and public URL validators (zero C FFI).
 fn is_valid_email_trimmed(s: const u8[:]) -> bool {
-    return val_email_trimmed_raw(s) != 0;
+    let n = s.len;
+    if n < 3 || n > 254 { return false; }
+    var at: i64 = -1;
+    var dot_after_at = false;
+    var prev_dot = false;
+    for i in n {
+        let c = s[i];
+        if c <= 32 || c >= 127 { return false; }
+        if c == '@' {
+            if at >= 0 || i == 0 || i == n - 1 || i > 64 || prev_dot { return false; }
+            at = i;
+            prev_dot = false;
+            continue;
+        }
+        if at < 0 {
+            let ok_local = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                           (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                           c == '-' || c == '+' || c == '%';
+            if !ok_local { return false; }
+            if c == '.' {
+                if i == 0 || prev_dot { return false; }
+                prev_dot = true;
+            } else {
+                prev_dot = false;
+            }
+        } else {
+            let ok_dom = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                         (c >= '0' && c <= '9') || c == '.' || c == '-';
+            if !ok_dom { return false; }
+            if c == '.' {
+                if i == at + 1 || i == n - 1 || prev_dot { return false; }
+                dot_after_at = true;
+                prev_dot = true;
+            } else {
+                if c == '-' && (i == at + 1 || i == n - 1) { return false; }
+                prev_dot = false;
+            }
+        }
+    }
+    return at > 0 && dot_after_at && (n - at - 1) <= 253;
 }
 
 fn is_valid_slug_trimmed(s: const u8[:]) -> bool {
-    return val_slug_trimmed_raw(s) != 0;
+    let n = s.len;
+    if n == 0 || n > 128 { return false; }
+    let c0 = s[0];
+    let c1 = s[n - 1];
+    let ok0 = (c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9');
+    let ok1 = (c1 >= 'a' && c1 <= 'z') || (c1 >= '0' && c1 <= '9');
+    if !ok0 || !ok1 { return false; }
+    var prev_dash = false;
+    for i in n {
+        let c = s[i];
+        if c == '-' {
+            if prev_dash { return false; }
+            prev_dash = true;
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            prev_dash = false;
+        } else {
+            return false;
+        }
+    }
+    return true;
 }
 
 fn is_valid_email_fast(s: const u8[:]) -> bool {
@@ -239,12 +293,8 @@ fn is_safe_public_url_slow(raw_host: const u8[:], needs_norm: bool, has_non_ip_c
     return find(host, ".") > 0 && find(host, "..") < 0;
 }
 
-// Hardened SSRF URL guard: allows only http(s):// with public DNS/IPv4 hosts.
-// Fast NEON SIMD path handles standard lowercase public DNS URLs; edge cases fall back to full K guard.
+// Hardened Pure-K SSRF URL guard: allows only http(s):// with public DNS/IPv4 hosts.
 fn is_safe_public_url_trimmed(s: const u8[:]) -> bool {
-    let r = val_public_url_trimmed_raw(s);
-    if r == 1 { return true; }
-    if r == 0 { return false; }
     return is_safe_public_url_fallback(s);
 }
 
