@@ -1,6 +1,6 @@
 package {
     name = "kboot_validation"
-    version = "0.4.0"
+    version = "0.5.0"
     license = "MIT"
     description = "Compile-time typed struct validation (Laravel Rust #[laravel::input] equivalent), tri-state Patch<T>, sensitive-field redaction, SSRF URL guard, and HTTP 422 error bags."
     edition = "2026"

@@ -407,7 +407,7 @@ fn json_decode_val<S>(r: json::Reader&, target: S&) {
     target.append(s[..lim]);
 }
 
-// Serialize any flat K struct to JSON at compile time.
+// Serialize any flat K struct to JSON at compile time (zero per-field key copies).
 // Honors `@JsonName("alias")`, omits `@JsonIgnore` and `@Sensitive` fields automatically.
 fn to_json<T>(val: T, out: u8[>..]&) {
     out.push('{');
@@ -422,11 +422,11 @@ fn to_json<T>(val: T, out: u8[>..]&) {
         }
         if !omit {
             if count > 0 { out.push(','); }
-            var key: u8[..63] = N;
+            var key: const u8[:] = N;
             const for <JN, JA, JM> in decorated<JsonName, T> {
-                const if JN == N { key = kboot_ddd::clip(JM.name, 63); }
+                const if JN == N { key = JM.name; }
             }
-            json::format_string(out, key[..]);
+            json::format_string(out, key);
             out.push(':');
             json_encode_val(out, val.A);
             count += 1;
@@ -444,11 +444,11 @@ fn from_json<T>(src: const u8[:], target: T&) -> bool {
     json::each_member(r) { key =>
         var matched = false;
         const for <N, A> in fields<T> {
-            var alias: u8[..63] = N;
+            var alias: const u8[:] = N;
             const for <JN, JA, JM> in decorated<JsonName, T> {
-                const if JN == N { alias = kboot_ddd::clip(JM.name, 63); }
+                const if JN == N { alias = JM.name; }
             }
-            if !matched && (key == N || key == alias[..]) {
+            if !matched && (key == N || key == alias) {
                 json_decode_val(r, target.A);
                 matched = true;
             }
@@ -465,4 +465,97 @@ fn bind_validate_json<T>(src: const u8[:], target: T&, bag: ValidationBag&) -> b
         return false;
     }
     return validate(target, bag);
+}
+
+// ---------------------------------------------------------------------------
+// Compile-Time URL-Encoded Query / Form Struct Binder (`from_urlencoded<T>`)
+// ---------------------------------------------------------------------------
+
+fn hex_nibble(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0') as i32; }
+    if c >= 'a' && c <= 'f' { return (c - 'a' + 10) as i32; }
+    if c >= 'A' && c <= 'F' { return (c - 'A' + 10) as i32; }
+    return -1;
+}
+
+fn form_url_decode(s: const u8[:], out: u8[>..]&) {
+    var i: i64 = 0;
+    while i < s.len {
+        if s[i] == '%' && i + 2 < s.len {
+            let hi = hex_nibble(s[i + 1]);
+            let lo = hex_nibble(s[i + 2]);
+            if hi >= 0 && lo >= 0 {
+                out.push(((hi << 4) | lo) as! u8);
+                i += 3;
+                continue;
+            }
+        }
+        if s[i] == '+' { out.push(' '); } else { out.push(s[i]); }
+        i += 1;
+    }
+}
+
+fn kv_assign_val(raw: const u8[:], target: i64&) -> bool {
+    let v, ok = parse_int(trim(raw), 10);
+    if ok { target = v; }
+    return ok;
+}
+fn kv_assign_val(raw: const u8[:], target: i32&) -> bool {
+    let v, ok = parse_int(trim(raw), 10);
+    if ok { target = v as! i32; }
+    return ok;
+}
+fn kv_assign_val(raw: const u8[:], target: u64&) -> bool {
+    let v, ok = parse_int(trim(raw), 10);
+    if ok && v >= 0 { target = v as! u64; return true; }
+    return false;
+}
+fn kv_assign_val(raw: const u8[:], target: bool&) -> bool {
+    let t = trim(raw);
+    if t == "true" || t == "1" || t == "yes" || t == "on" { target = true; return true; }
+    if t == "false" || t == "0" || t == "no" || t == "off" { target = false; return true; }
+    return false;
+}
+fn kv_assign_val(raw: const u8[:], target: u8[>..]&) -> bool {
+    target.clear();
+    target.append(raw);
+    return true;
+}
+fn kv_assign_val<S>(raw: const u8[:], target: S&) -> bool {
+    target.clear();
+    let lim = if target.cap > 0 && raw.len > target.cap { target.cap } else { raw.len };
+    target.append(raw[..lim]);
+    return true;
+}
+
+// Parse URL query string or `application/x-www-form-urlencoded` body into any flat struct T.
+fn from_urlencoded<T>(src: const u8[:], target: T&) -> i64 {
+    var matched_total: i64 = 0;
+    var pos: i64 = 0;
+    while pos < src.len {
+        let amp = find(src[pos..], "&");
+        let end = if amp < 0 { src.len } else { pos + amp };
+        let part = src[pos..end];
+        let eq = find(part, "=");
+        if eq > 0 {
+            var k: u8[>..] = [];
+            var v: u8[>..] = [];
+            form_url_decode(part[..eq], k);
+            form_url_decode(part[eq + 1..], v);
+            var hit = false;
+            const for <N, A> in fields<T> {
+                var alias: const u8[:] = N;
+                const for <JN, JA, JM> in decorated<JsonName, T> {
+                    const if JN == N { alias = JM.name; }
+                }
+                if !hit && (k[..] == N || k[..] == alias) {
+                    if kv_assign_val(v[..], target.A) { matched_total += 1; }
+                    hit = true;
+                }
+            }
+        }
+        if amp < 0 { break; }
+        pos = end + 1;
+    }
+    return matched_total;
 }
