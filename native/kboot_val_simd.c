@@ -7,8 +7,22 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #define KBOOT_VAL_NEON 1
+#define KBOOT_VAL_SSE2 0
+#elif defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#define KBOOT_VAL_NEON 0
+#define KBOOT_VAL_SSE2 1
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+static inline int kboot_ctz32(uint32_t x) { unsigned long r; _BitScanForward(&r, x); return (int)r; }
+static inline int kboot_clz32(uint32_t x) { unsigned long r; _BitScanReverse(&r, x); return 31 - (int)r; }
+#else
+static inline int kboot_ctz32(uint32_t x) { return __builtin_ctz(x); }
+static inline int kboot_clz32(uint32_t x) { return __builtin_clz(x); }
+#endif
 #else
 #define KBOOT_VAL_NEON 0
+#define KBOOT_VAL_SSE2 0
 #endif
 
 typedef struct {
@@ -58,6 +72,33 @@ int32_t kboot_val_email_trimmed(k_sl_u8 s) {
         }
         return 0;
     }
+#elif KBOOT_VAL_SSE2
+    if (n <= 16) {
+        uint8_t tmp[16];
+        __m128i v;
+        if (n == 16) {
+            v = _mm_loadu_si128((const __m128i *)p);
+        } else {
+            memset(tmp, 'a', 16);
+            memcpy(tmp, p, (size_t)n);
+            v = _mm_loadu_si128((const __m128i *)tmp);
+        }
+        __m128i vx = _mm_xor_si128(v, _mm_set1_epi8((char)0x80));
+        __m128i bad = _mm_or_si128(
+            _mm_cmplt_epi8(vx, _mm_set1_epi8((char)(33 ^ 0x80))),
+            _mm_cmpgt_epi8(vx, _mm_set1_epi8((char)(126 ^ 0x80)))
+        );
+        if (_mm_movemask_epi8(bad) != 0) return 0;
+        uint32_t at_m = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8('@')));
+        if (at_m == 0) return 0;
+        int at0 = kboot_ctz32(at_m);
+        int at1 = 31 - kboot_clz32(at_m);
+        if (at0 != at1 || at0 == 0 || at0 >= 15) return 0;
+        uint32_t dot_m = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8('.')));
+        uint32_t after_at = dot_m >> (at0 + 1);
+        if (after_at == 0 || (after_at & 1u) != 0) return 0;
+        return 1;
+    }
 #endif
 
     int64_t at = -1, dot = -1;
@@ -88,6 +129,19 @@ static inline int32_t neon_check_slug_16(uint8x16_t v) {
     if ((dm & (dm >> 4)) != 0) return 0;
     return 1;
 }
+#elif KBOOT_VAL_SSE2
+static inline int32_t sse2_check_slug_16(__m128i v) {
+    __m128i is_lo = _mm_and_si128(_mm_cmpgt_epi8(v, _mm_set1_epi8('a' - 1)), _mm_cmplt_epi8(v, _mm_set1_epi8('z' + 1)));
+    __m128i is_dg = _mm_and_si128(_mm_cmpgt_epi8(v, _mm_set1_epi8('0' - 1)), _mm_cmplt_epi8(v, _mm_set1_epi8('9' + 1)));
+    __m128i is_up = _mm_and_si128(_mm_cmpgt_epi8(v, _mm_set1_epi8('A' - 1)), _mm_cmplt_epi8(v, _mm_set1_epi8('Z' + 1)));
+    __m128i is_us = _mm_cmpeq_epi8(v, _mm_set1_epi8('_'));
+    __m128i is_da = _mm_cmpeq_epi8(v, _mm_set1_epi8('-'));
+    __m128i ok = _mm_or_si128(_mm_or_si128(is_lo, is_dg), _mm_or_si128(_mm_or_si128(is_up, is_us), is_da));
+    if (_mm_movemask_epi8(ok) != 0xFFFF) return 0;
+    uint32_t dm = (uint32_t)_mm_movemask_epi8(is_da);
+    if ((dm & (dm >> 1)) != 0) return 0;
+    return 1;
+}
 #endif
 
 int32_t kboot_val_slug_trimmed(k_sl_u8 s) {
@@ -108,6 +162,18 @@ int32_t kboot_val_slug_trimmed(k_sl_u8 s) {
         memset(tmp, 'a', 16);
         memcpy(tmp, p, (size_t)n);
         return neon_check_slug_16(vld1q_u8(tmp));
+    }
+#elif KBOOT_VAL_SSE2
+    if (n >= 16 && n <= 32) {
+        if (!sse2_check_slug_16(_mm_loadu_si128((const __m128i *)p))) return 0;
+        if (n > 16 && !sse2_check_slug_16(_mm_loadu_si128((const __m128i *)(p + n - 16)))) return 0;
+        return 1;
+    }
+    if (n < 16) {
+        uint8_t tmp[16];
+        memset(tmp, 'a', 16);
+        memcpy(tmp, p, (size_t)n);
+        return sse2_check_slug_16(_mm_loadu_si128((const __m128i *)tmp));
     }
 #endif
 
