@@ -1,5 +1,5 @@
 KLOCK	1
-project	kboot_validation	.	0.3.0	99a59deb1f132f743952da2ece7897d38827798cee95e0b2d4dc07ef36dcdad7
-path	kboot_ddd	../kboot-ddd	0.3.0		00982224f5c4004ac1f7ac400115747ed08a1cedae4e8432f74a9a27f6e3a009	
+project	kboot_validation	.	0.4.0	c3801e566ca518fbfef7c627a5efa93d7cd0832643aa80563c32f74fb8aa1368
+path	kboot_ddd	../kboot-ddd	0.4.0		6d82939cda8ef932282e097c0ba823d37c579578c8eed2cd1e3f72c053800a98	
 edge	0	1	run	
-checksum	823ab4497c147e92795f286d40bee130d3e04ce29a5439e81ec35301e8a7dbbb
+checksum	144e74e36efa61ddf1777d5640480557b9507c9ca0c9e60ffcc4c4c37b3cb2b6

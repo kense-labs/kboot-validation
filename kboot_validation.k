@@ -21,6 +21,8 @@ decorator Slug() on field;
 decorator OneOf(csv: const u8[:]) on field;
 decorator PublicUrl() on field;
 decorator Sensitive() on field;
+decorator JsonName(name: const u8[:]) on field;
+decorator JsonIgnore() on field;
 
 // ---------------------------------------------------------------------------
 // Tri-State Patch Field (Distinguishes Omitted vs Explicit Null vs Present)
@@ -341,4 +343,126 @@ fn format_safe_json<T>(input: const T&, out: u8[>..]&) {
         }
     }
     out.push('}');
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Macro Compile-Time Struct <-> JSON Codec (`fields<T>` + `@JsonName`/`@JsonIgnore`/`@Sensitive`)
+// ---------------------------------------------------------------------------
+
+fn json_encode_val(out: u8[>..]&, v: i64) { json::format_int(out, v); }
+fn json_encode_val(out: u8[>..]&, v: i32) { json::format_int(out, v); }
+fn json_encode_val(out: u8[>..]&, v: i16) { json::format_int(out, v); }
+fn json_encode_val(out: u8[>..]&, v: i8) { json::format_int(out, v); }
+fn json_encode_val(out: u8[>..]&, v: u64) { format(out, v); }
+fn json_encode_val(out: u8[>..]&, v: u32) { json::format_int(out, v); }
+fn json_encode_val(out: u8[>..]&, v: u16) { json::format_int(out, v); }
+fn json_encode_val(out: u8[>..]&, v: u8) { json::format_int(out, v); }
+fn json_encode_val(out: u8[>..]&, v: bool) { json::format_bool(out, v); }
+fn json_encode_val(out: u8[>..]&, v: f64) { json::format_number(out, v); }
+fn json_encode_val(out: u8[>..]&, v: f32) { json::format_number(out, v); }
+fn json_encode_val(out: u8[>..]&, v: const u8[:]) { json::format_string(out, v); }
+
+fn json_decode_val(r: json::Reader&, target: i64&) {
+    if json::peek(r) == 'n' { json::skip(r); return; }
+    target = json::read_int(r);
+}
+fn json_decode_val(r: json::Reader&, target: i32&) {
+    if json::peek(r) == 'n' { json::skip(r); return; }
+    target = json::read_int(r) as! i32;
+}
+fn json_decode_val(r: json::Reader&, target: u64&) {
+    if json::peek(r) == 'n' { json::skip(r); return; }
+    target = json::read_int(r) as! u64;
+}
+fn json_decode_val(r: json::Reader&, target: u32&) {
+    if json::peek(r) == 'n' { json::skip(r); return; }
+    target = json::read_int(r) as! u32;
+}
+fn json_decode_val(r: json::Reader&, target: bool&) {
+    if json::peek(r) == 'n' { json::skip(r); return; }
+    target = json::read_bool(r);
+}
+fn json_decode_val(r: json::Reader&, target: f64&) {
+    if json::peek(r) == 'n' { json::skip(r); return; }
+    target = json::read_number(r);
+}
+fn json_decode_val(r: json::Reader&, target: f32&) {
+    if json::peek(r) == 'n' { json::skip(r); return; }
+    target = json::read_number(r) as f32;
+}
+fn json_decode_val(r: json::Reader&, target: u8[>..]&) {
+    if json::peek(r) == 'n' { json::skip(r); return; }
+    var tmp: u8[>..] = [];
+    let s = json::read_string(r, tmp);
+    target.clear();
+    target.append(s);
+}
+// Generic overload for ANY fixed-capacity inline string field `u8[..N]` (bounds-safe truncation).
+fn json_decode_val<S>(r: json::Reader&, target: S&) {
+    if json::peek(r) == 'n' { json::skip(r); return; }
+    var tmp: u8[>..] = [];
+    let s = json::read_string(r, tmp);
+    target.clear();
+    let lim = if target.cap > 0 && s.len > target.cap { target.cap } else { s.len };
+    target.append(s[..lim]);
+}
+
+// Serialize any flat K struct to JSON at compile time.
+// Honors `@JsonName("alias")`, omits `@JsonIgnore` and `@Sensitive` fields automatically.
+fn to_json<T>(val: T, out: u8[>..]&) {
+    out.push('{');
+    var count: i64 = 0;
+    const for <N, A> in fields<T> {
+        var omit = false;
+        const for <IN, IA, IM> in decorated<JsonIgnore, T> {
+            const if IN == N { omit = true; }
+        }
+        const for <SN, SA, SM> in decorated<Sensitive, T> {
+            const if SN == N { omit = true; }
+        }
+        if !omit {
+            if count > 0 { out.push(','); }
+            var key: u8[..63] = N;
+            const for <JN, JA, JM> in decorated<JsonName, T> {
+                const if JN == N { key = kboot_ddd::clip(JM.name, 63); }
+            }
+            json::format_string(out, key[..]);
+            out.push(':');
+            json_encode_val(out, val.A);
+            count += 1;
+        }
+    }
+    out.push('}');
+}
+
+// Deserialize a JSON object directly into struct `target` in one streaming pass.
+// Matches either exact K field name or `@JsonName` alias; ignores unknown keys.
+fn from_json<T>(src: const u8[:], target: T&) -> bool {
+    let trimmed = trim(src);
+    if trimmed.len == 0 || trimmed[0] != '{' { return false; }
+    var r = json::reader(trimmed);
+    json::each_member(r) { key =>
+        var matched = false;
+        const for <N, A> in fields<T> {
+            var alias: u8[..63] = N;
+            const for <JN, JA, JM> in decorated<JsonName, T> {
+                const if JN == N { alias = kboot_ddd::clip(JM.name, 63); }
+            }
+            if !matched && (key == N || key == alias[..]) {
+                json_decode_val(r, target.A);
+                matched = true;
+            }
+        }
+        if !matched { json::skip(r); }
+    }
+    return r.error.len == 0;
+}
+
+// One-step DTO binding + compile-time field validation.
+fn bind_validate_json<T>(src: const u8[:], target: T&, bag: ValidationBag&) -> bool {
+    if !from_json(src, target) {
+        bag_add(bag, "_body", "json", "request body must be a valid JSON object");
+        return false;
+    }
+    return validate(target, bag);
 }
