@@ -1,6 +1,5 @@
-// KBoot Validation — Compile-time typed input validation equivalent to
-// Laravel for Rust's `#[laravel::input]`, powered by K's typed field decorators
-// and `const for` specialization over `decorated<..., T>` and `fields<T>`.
+// KBoot Validation — 100% Pure-K compile-time typed input validation,
+// powered by K's typed field decorators and `const for` specialization over `decorated<..., T>` and `fields<T>`.
 
 namespace kboot_validation;
 
@@ -18,6 +17,8 @@ decorator MaxLen(n: i64) on field;
 decorator Range(min: i64, max: i64) on field;
 decorator Email() on field;
 decorator Slug() on field;
+decorator Uuid() on field;
+decorator AlphaNum() on field;
 decorator OneOf(csv: const u8[:]) on field;
 decorator PublicUrl() on field;
 decorator Sensitive() on field;
@@ -177,7 +178,19 @@ fn looks_like_obfuscated_ip(host: const u8[:]) -> bool {
     return all_digits;
 }
 
-// Pure-K RFC email, slug, and public URL validators (zero C FFI).
+// Pure-K 128-entry ASCII bitmask LUT (1 load + 1 bitwise AND per byte, zero C FFI).
+// bit0=slug(a-z0-9), bit1=alphanum(a-zA-Z0-9), bit2=email_local_extra(._-+%), bit3=hex(0-9a-fA-F)
+let VAL_ASCII_MASK: u8[128] = [
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,4,0,0,0,0,0,4,0,4,4,0,
+    11,11,11,11,11,11,11,11,11,11,0,0,0,0,0,0,
+    0,10,10,10,10,10,10,2,2,2,2,2,2,2,2,2,
+    2,2,2,2,2,2,2,2,2,2,2,0,0,0,0,4,
+    0,11,11,11,11,11,11,3,3,3,3,3,3,3,3,3,
+    3,3,3,3,3,3,3,3,3,3,3,0,0,0,0,0,
+];
+
 fn is_valid_email_trimmed(s: const u8[:]) -> bool {
     let n = s.len;
     if n < 3 || n > 254 { return false; }
@@ -193,11 +206,9 @@ fn is_valid_email_trimmed(s: const u8[:]) -> bool {
             prev_dot = false;
             continue;
         }
+        let m = VAL_ASCII_MASK[c as i64];
         if at < 0 {
-            let ok_local = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                           (c >= '0' && c <= '9') || c == '.' || c == '_' ||
-                           c == '-' || c == '+' || c == '%';
-            if !ok_local { return false; }
+            if (m & 6) == 0 { return false; }
             if c == '.' {
                 if i == 0 || prev_dot { return false; }
                 prev_dot = true;
@@ -205,16 +216,17 @@ fn is_valid_email_trimmed(s: const u8[:]) -> bool {
                 prev_dot = false;
             }
         } else {
-            let ok_dom = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                         (c >= '0' && c <= '9') || c == '.' || c == '-';
-            if !ok_dom { return false; }
-            if c == '.' {
+            if (m & 2) != 0 {
+                prev_dot = false;
+            } else if c == '.' {
                 if i == at + 1 || i == n - 1 || prev_dot { return false; }
                 dot_after_at = true;
                 prev_dot = true;
-            } else {
-                if c == '-' && (i == at + 1 || i == n - 1) { return false; }
+            } else if c == '-' {
+                if i == at + 1 || i == n - 1 { return false; }
                 prev_dot = false;
+            } else {
+                return false;
             }
         }
     }
@@ -226,23 +238,47 @@ fn is_valid_slug_trimmed(s: const u8[:]) -> bool {
     if n == 0 || n > 128 { return false; }
     let c0 = s[0];
     let c1 = s[n - 1];
-    let ok0 = (c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9');
-    let ok1 = (c1 >= 'a' && c1 <= 'z') || (c1 >= '0' && c1 <= '9');
-    if !ok0 || !ok1 { return false; }
+    if c0 >= 128 || c1 >= 128 { return false; }
+    if (VAL_ASCII_MASK[c0 as i64] & 1) == 0 || (VAL_ASCII_MASK[c1 as i64] & 1) == 0 { return false; }
     var prev_dash = false;
     for i in n {
         let c = s[i];
-        if c == '-' {
+        if c >= 128 { return false; }
+        if (VAL_ASCII_MASK[c as i64] & 1) != 0 {
+            prev_dash = false;
+        } else if c == '-' {
             if prev_dash { return false; }
             prev_dash = true;
-        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
-            prev_dash = false;
         } else {
             return false;
         }
     }
     return true;
 }
+
+fn is_valid_uuid_trimmed(s: const u8[:]) -> bool {
+    if s.len != 36 { return false; }
+    for i in 36 {
+        let c = s[i];
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false; }
+        } else {
+            if c >= 128 || (VAL_ASCII_MASK[c as i64] & 8) == 0 { return false; }
+        }
+    }
+    return true;
+}
+
+fn is_valid_alphanum_trimmed(s: const u8[:]) -> bool {
+    if s.len == 0 { return false; }
+    for c in s {
+        if c >= 128 || (VAL_ASCII_MASK[c as i64] & 2) == 0 { return false; }
+    }
+    return true;
+}
+
+fn is_valid_uuid(s: const u8[:]) -> bool { return is_valid_uuid_trimmed(trim_fast(s)); }
+fn is_valid_alphanum(s: const u8[:]) -> bool { return is_valid_alphanum_trimmed(trim_fast(s)); }
 
 fn is_valid_email_fast(s: const u8[:]) -> bool {
     return is_valid_email_trimmed(trim_fast(s));
@@ -366,6 +402,8 @@ fn err_max_len(bag: ValidationBag&, name: const u8[:], n: i64) { bag_add(bag, na
 fn err_range(bag: ValidationBag&, name: const u8[:], mn: i64, mx: i64) { bag_add(bag, name, "range", str(name, " must be between ", mn, " and ", mx)); }
 fn err_email(bag: ValidationBag&, name: const u8[:]) { bag_add(bag, name, "email", str(name, " must be a valid email address")); }
 fn err_slug(bag: ValidationBag&, name: const u8[:]) { bag_add(bag, name, "slug", str(name, " must be a valid slug")); }
+fn err_uuid(bag: ValidationBag&, name: const u8[:]) { bag_add(bag, name, "uuid", str(name, " must be a valid UUID")); }
+fn err_alphanum(bag: ValidationBag&, name: const u8[:]) { bag_add(bag, name, "alphanum", str(name, " must be alphanumeric")); }
 fn err_one_of(bag: ValidationBag&, name: const u8[:], csv: const u8[:]) { bag_add(bag, name, "one_of", str(name, " must be one of: ", csv)); }
 fn err_public_url(bag: ValidationBag&, name: const u8[:]) { bag_add(bag, name, "public_url", str(name, " must be a public http(s) URL")); }
 
@@ -397,6 +435,14 @@ fn validate<T>(input: const T&, bag: ValidationBag&) -> bool {
     const for <Name, A, M> in decorated<Slug, T> {
         let v = trim_fast(input.A[..]);
         if v.len > 0 && !is_valid_slug_trimmed(v) { err_slug(bag, Name); }
+    }
+    const for <Name, A, M> in decorated<Uuid, T> {
+        let v = trim_fast(input.A[..]);
+        if v.len > 0 && !is_valid_uuid_trimmed(v) { err_uuid(bag, Name); }
+    }
+    const for <Name, A, M> in decorated<AlphaNum, T> {
+        let v = trim_fast(input.A[..]);
+        if v.len > 0 && !is_valid_alphanum_trimmed(v) { err_alphanum(bag, Name); }
     }
     const for <Name, A, M> in decorated<OneOf, T> {
         let v = trim_fast(input.A[..]);

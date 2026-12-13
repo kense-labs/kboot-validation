@@ -81,5 +81,13 @@ fn main() {
     assert(!kboot_validation::is_safe_public_url("http://169.254.169.254/latest/meta-data"));
     assert(!kboot_validation::is_safe_public_url("http://172.16.0.1/admin"));
     assert(!kboot_validation::is_safe_public_url("file:///etc/passwd"));
+
+    // 6. Enterprise UUID & AlphaNum validators
+    assert(kboot_validation::is_valid_uuid("550e8400-e29b-41d4-a716-446655440000"));
+    assert(!kboot_validation::is_valid_uuid("550e8400-e29b-41d4-a716-44665544000g"));
+    assert(!kboot_validation::is_valid_uuid("not-a-uuid"));
+    assert(kboot_validation::is_valid_alphanum("KBoot2026GA"));
+    assert(!kboot_validation::is_valid_alphanum("KBoot-2026"));
+
     print("kboot_validation tests passed");
 }

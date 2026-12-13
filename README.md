@@ -1,15 +1,16 @@
 # kboot-validation
 
-Part of [**KBoot**](https://github.com/kense-labs/kboot) — the full-stack DDD web framework for the [K programming language](https://github.com/kense-labs/klang) (inspired by Laravel for Rust).
+Compile-time typed input validation and zero-macro serialization for [**KBoot**](https://github.com/kense-labs/kboot) — the 100% Pure-K full-stack web and microservices framework for the [K programming language](https://github.com/kense-labs/klang).
 
-## Overview
+## Core Capabilities
 
-- **Module**: `kboot_validation` (`kboot_validation.k`)
-- **Description**: Compile-time typed struct validation (`@Required`, `@MinLen`, `@MaxLen`, `@Range`, `@Email`, `@Slug`, `@OneOf`, hardened SSRF `@PublicUrl`, `@Sensitive` log redaction), tri-state `Patch<T>`, and RFC 422 JSON error bags.
+- **Module**: `kboot_validation` (`kboot_validation.k`) — zero runtime reflection, zero custom C/C++ wrappers.
+- **Compile-Time Validators**: `@Required`, `@MinLen`, `@MaxLen`, `@Range`, `@Email`, `@Slug`, `@Uuid`, `@AlphaNum`, `@OneOf`, SSRF-hardened `@PublicUrl`, `@Sensitive` log redaction, `@JsonName`, and `@JsonIgnore`, expanded via `const for` with a 128-byte ASCII bitmask LUT.
+- **Typed Codecs & Errors**: Zero-macro `fields<T>` Struct↔JSON & URL-encoded form/query codecs, tri-state `Patch<T>` partial updates, and RFC 422 JSON validation error bags.
 
 ## Development & Testing
 
-This repository is mounted as a Git submodule at `packages/kboot-validation` inside [`kense-labs/kboot`](https://github.com/kense-labs/kboot):
+Mounted as a Git submodule at `packages/kboot-validation` inside [`kense-labs/kboot`](https://github.com/kense-labs/kboot):
 
 ```bash
 git clone --recursive https://github.com/kense-labs/kboot.git
