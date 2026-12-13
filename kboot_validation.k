@@ -73,7 +73,7 @@ fn bag_ok(bag: const ValidationBag&) -> bool {
 }
 
 fn bag_clear(bag: ValidationBag&) {
-    bag.errors.clear();
+    if bag.errors.len > 0 { bag.errors.clear(); }
 }
 
 fn bag_format_422_json(bag: const ValidationBag&, out: u8[>..]&) {
@@ -177,50 +177,34 @@ fn looks_like_obfuscated_ip(host: const u8[:]) -> bool {
     return all_digits;
 }
 
-// Hardened SSRF URL guard: allows only http(s):// with public DNS/IPv4 hosts.
-// Rejects case-mixed schemes/hosts, userinfo (@), ?/# authority confusion, trailing dots,
-// IPv6 brackets, octal/hex/decimal IP obfuscations, loopback, link-local, CGNAT, RFC1918,
-// benchmark (198.18.0.0/15), and multicast/reserved (>=224.0.0.0).
-fn is_safe_public_url(raw: const u8[:]) -> bool {
-    let s = trim(raw);
-    let rest = if starts_with_fold(s, "https://") { s[8..] }
-               else if starts_with_fold(s, "http://") { s[7..] }
-               else { return false; };
+// ARM64 NEON SIMD-accelerated validators (kboot_validation.build; portable scalar fallback on non-ARM64)
+extern fn val_email_trimmed_raw(s: const u8[:]) -> i32 = "kboot_val_email_trimmed";
+extern fn val_slug_trimmed_raw(s: const u8[:]) -> i32 = "kboot_val_slug_trimmed";
+extern fn val_public_url_trimmed_raw(s: const u8[:]) -> i32 = "kboot_val_public_url_trimmed";
 
-    if rest.len == 0 { return false; }
-    // Authority ends at the earliest of '/', '?', '#'
-    var auth_end: i64 = rest.len;
-    for i in rest.len {
-        let c = rest[i];
-        if c == '/' || c == '?' || c == '#' { auth_end = i; break; }
-        if c <= 32 || c >= 127 { return false; }
-    }
-    let authority = rest[..auth_end];
-    if authority.len == 0 || find(authority, "@") >= 0 { return false; }
+fn is_valid_email_trimmed(s: const u8[:]) -> bool {
+    return val_email_trimmed_raw(s) != 0;
+}
 
-    // Reject IPv6 brackets and extract host before optional :port
-    if authority[0] == '[' { return false; }
-    let colon = find(authority, ":");
-    let raw_host = if colon < 0 { authority } else { authority[..colon] };
-    if raw_host.len == 0 || raw_host.len > 253 { return false; }
-    if colon >= 0 {
-        let port_s = authority[colon + 1..];
-        let pv, okp = parse_int(port_s, 10);
-        if !okp || pv < 1 || pv > 65535 { return false; }
-    }
+fn is_valid_slug_trimmed(s: const u8[:]) -> bool {
+    return val_slug_trimmed_raw(s) != 0;
+}
 
-    // Fast path: check if raw_host is already valid lowercase ASCII with no trailing dot
-    var needs_norm = raw_host[raw_host.len - 1] == '.';
-    for c in raw_host {
-        if c >= 'A' && c <= 'Z' {
-            needs_norm = true;
-        } else {
-            let valid_ch = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.';
-            if !valid_ch { return false; }
-        }
-    }
-    if raw_host[0] == '.' { return false; }
+fn is_valid_email_fast(s: const u8[:]) -> bool {
+    return is_valid_email_trimmed(trim_fast(s));
+}
 
+fn is_valid_slug_fast(s: const u8[:]) -> bool {
+    return is_valid_slug_trimmed(trim_fast(s));
+}
+
+fn trim_fast(s: const u8[:]) -> const u8[:] {
+    if s.len == 0 { return s; }
+    if s[0] > 32 && s[s.len - 1] > 32 { return s; }
+    return trim(s);
+}
+
+fn is_safe_public_url_slow(raw_host: const u8[:], needs_norm: bool, has_non_ip_char: bool) -> bool {
     var hbuf: u8[254] = [0; 254];
     var hlen = raw_host.len;
     if needs_norm {
@@ -235,6 +219,9 @@ fn is_safe_public_url(raw: const u8[:]) -> bool {
        ends_with(host, ".home.arpa") {
         return false;
     }
+    if has_non_ip_char {
+        return find(host, ".") > 0 && find(host, "..") < 0;
+    }
     if looks_like_obfuscated_ip(host) { return false; }
 
     var octs: i64[4] = [0; 4];
@@ -242,77 +229,132 @@ fn is_safe_public_url(raw: const u8[:]) -> bool {
         let a = octs[0];
         let b = octs[1];
         if a == 0 || a == 10 || a == 127 || a >= 224 { return false; }
-        if a == 100 && b >= 64 && b <= 127 { return false; } // RFC 6598 CGNAT
-        if a == 169 && b == 254 { return false; }            // Link-local / cloud metadata
-        if a == 172 && b >= 16 && b <= 31 { return false; }  // RFC 1918
-        if a == 192 && b == 168 { return false; }            // RFC 1918
-        if a == 198 && (b == 18 || b == 19) { return false; }// Benchmark
+        if a == 100 && b >= 64 && b <= 127 { return false; }
+        if a == 169 && b == 254 { return false; }
+        if a == 172 && b >= 16 && b <= 31 { return false; }
+        if a == 192 && b == 168 { return false; }
+        if a == 198 && (b == 18 || b == 19) { return false; }
         return true;
     }
-
     return find(host, ".") > 0 && find(host, "..") < 0;
+}
+
+// Hardened SSRF URL guard: allows only http(s):// with public DNS/IPv4 hosts.
+// Fast NEON SIMD path handles standard lowercase public DNS URLs; edge cases fall back to full K guard.
+fn is_safe_public_url_trimmed(s: const u8[:]) -> bool {
+    let r = val_public_url_trimmed_raw(s);
+    if r == 1 { return true; }
+    if r == 0 { return false; }
+    return is_safe_public_url_fallback(s);
+}
+
+fn is_safe_public_url_fallback(s: const u8[:]) -> bool {
+    let rest = if starts_with_fold(s, "https://") { s[8..] }
+               else if starts_with_fold(s, "http://") { s[7..] }
+               else { return false; };
+
+    if rest.len == 0 || rest[0] == '[' || rest[0] == '.' { return false; }
+    var auth_end: i64 = rest.len;
+    var colon: i64 = -1;
+    var needs_norm = false;
+    var has_non_ip_char = false;
+    var has_dot = false;
+    var prev_dot = false;
+
+    for i in rest.len {
+        let c = rest[i];
+        if c == '/' || c == '?' || c == '#' { auth_end = i; break; }
+        if c <= 32 || c >= 127 || c == '@' { return false; }
+        if colon >= 0 { continue; }
+        if c == ':' { colon = i; continue; }
+        if c >= 'a' && c <= 'z' {
+            if c > 'f' && c != 'x' { has_non_ip_char = true; }
+            prev_dot = false;
+        } else if c >= '0' && c <= '9' {
+            prev_dot = false;
+        } else if c == '.' {
+            if prev_dot { return false; }
+            has_dot = true;
+            prev_dot = true;
+        } else if c == '-' {
+            has_non_ip_char = true;
+            prev_dot = false;
+        } else if c >= 'A' && c <= 'Z' {
+            needs_norm = true;
+            let lc = c + 32;
+            if lc > 'f' && lc != 'x' { has_non_ip_char = true; }
+            prev_dot = false;
+        } else {
+            return false;
+        }
+    }
+    if auth_end == 0 { return false; }
+    let raw_host = if colon < 0 { rest[..auth_end] } else { rest[..colon] };
+    if raw_host.len == 0 || raw_host.len > 253 { return false; }
+    if raw_host[raw_host.len - 1] == '.' { needs_norm = true; }
+    if colon >= 0 {
+        let port_s = rest[colon + 1..auth_end];
+        let pv, okp = parse_int(port_s, 10);
+        if !okp || pv < 1 || pv > 65535 { return false; }
+    }
+    if !needs_norm && has_non_ip_char && !has_dot { return false; }
+    return is_safe_public_url_slow(raw_host, needs_norm, has_non_ip_char);
+}
+
+fn is_safe_public_url(raw: const u8[:]) -> bool {
+    return is_safe_public_url_trimmed(trim_fast(raw));
 }
 
 // ---------------------------------------------------------------------------
 // Compile-Time Generic Struct Validation (`validate<T>`) & Safe Redacted Dump
 // ---------------------------------------------------------------------------
 
+// Out-of-line cold error reporters keep str(...) builders out of validate<T>'s hot stack frame.
+fn err_required(bag: ValidationBag&, name: const u8[:]) { bag_add(bag, name, "required", str(name, " is required")); }
+fn err_min_len(bag: ValidationBag&, name: const u8[:], n: i64) { bag_add(bag, name, "min_len", str(name, " must be at least ", n, " characters")); }
+fn err_max_len(bag: ValidationBag&, name: const u8[:], n: i64) { bag_add(bag, name, "max_len", str(name, " must be at most ", n, " characters")); }
+fn err_range(bag: ValidationBag&, name: const u8[:], mn: i64, mx: i64) { bag_add(bag, name, "range", str(name, " must be between ", mn, " and ", mx)); }
+fn err_email(bag: ValidationBag&, name: const u8[:]) { bag_add(bag, name, "email", str(name, " must be a valid email address")); }
+fn err_slug(bag: ValidationBag&, name: const u8[:]) { bag_add(bag, name, "slug", str(name, " must be a valid slug")); }
+fn err_one_of(bag: ValidationBag&, name: const u8[:], csv: const u8[:]) { bag_add(bag, name, "one_of", str(name, " must be one of: ", csv)); }
+fn err_public_url(bag: ValidationBag&, name: const u8[:]) { bag_add(bag, name, "public_url", str(name, " must be a public http(s) URL")); }
+
 fn validate<T>(input: const T&, bag: ValidationBag&) -> bool {
     let start_errs = bag.errors.len;
 
     const for <Name, A, M> in decorated<Required, T> {
-        let v = trim(input.A[..]);
-        if v.len == 0 {
-            bag_add(bag, Name, "required", str(Name, " is required"));
+        let raw = input.A[..];
+        if !(raw.len > 0 && (raw[0] > 32 || trim(raw).len > 0)) {
+            err_required(bag, Name);
         }
     }
     const for <Name, A, M> in decorated<MinLen, T> {
-        let v = trim(input.A[..]);
-        if v.len > 0 && v.len < M.n {
-            bag_add(bag, Name, "min_len", str(Name, " must be at least ", M.n, " characters"));
-        }
+        let v = trim_fast(input.A[..]);
+        if v.len > 0 && v.len < M.n { err_min_len(bag, Name, M.n); }
     }
     const for <Name, A, M> in decorated<MaxLen, T> {
         let v = input.A[..];
-        if v.len > M.n {
-            bag_add(bag, Name, "max_len", str(Name, " must be at most ", M.n, " characters"));
-        }
+        if v.len > M.n { err_max_len(bag, Name, M.n); }
     }
     const for <Name, A, M> in decorated<Range, T> {
         let v: i64 = input.A;
-        if v < M.min || v > M.max {
-            bag_add(bag, Name, "range", str(Name, " must be between ", M.min, " and ", M.max));
-        }
+        if v < M.min || v > M.max { err_range(bag, Name, M.min, M.max); }
     }
     const for <Name, A, M> in decorated<Email, T> {
-        let v = trim(input.A[..]);
-        if v.len > 0 {
-            let _, ok = kboot_ddd::email_parse(v);
-            if !ok {
-                bag_add(bag, Name, "email", str(Name, " must be a valid email address"));
-            }
-        }
+        let v = trim_fast(input.A[..]);
+        if v.len > 0 && !is_valid_email_trimmed(v) { err_email(bag, Name); }
     }
     const for <Name, A, M> in decorated<Slug, T> {
-        let v = trim(input.A[..]);
-        if v.len > 0 {
-            let _, ok = kboot_ddd::slug_parse(v);
-            if !ok {
-                bag_add(bag, Name, "slug", str(Name, " must be a valid slug"));
-            }
-        }
+        let v = trim_fast(input.A[..]);
+        if v.len > 0 && !is_valid_slug_trimmed(v) { err_slug(bag, Name); }
     }
     const for <Name, A, M> in decorated<OneOf, T> {
-        let v = trim(input.A[..]);
-        if v.len > 0 && !in_csv(v, M.csv) {
-            bag_add(bag, Name, "one_of", str(Name, " must be one of: ", M.csv));
-        }
+        let v = trim_fast(input.A[..]);
+        if v.len > 0 && !in_csv(v, M.csv) { err_one_of(bag, Name, M.csv); }
     }
     const for <Name, A, M> in decorated<PublicUrl, T> {
-        let v = trim(input.A[..]);
-        if v.len > 0 && !is_safe_public_url(v) {
-            bag_add(bag, Name, "public_url", str(Name, " must be a public http(s) URL"));
-        }
+        let v = trim_fast(input.A[..]);
+        if v.len > 0 && !is_safe_public_url_trimmed(v) { err_public_url(bag, Name); }
     }
 
     return bag.errors.len == start_errs;
