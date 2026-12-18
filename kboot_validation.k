@@ -93,6 +93,88 @@ fn bag_format_422_json(bag: const ValidationBag&, out: u8[>..]&) {
     out.append("]}");
 }
 
+// Fluent UFCS Chaining API on `ValidationBag&`
+fn clear(bag: ValidationBag&) -> ValidationBag& {
+    bag_clear(bag);
+    return bag;
+}
+
+fn add(bag: ValidationBag&, field: const u8[:], rule: const u8[:], message: const u8[:]) -> ValidationBag& {
+    bag_add(bag, field, rule, message);
+    return bag;
+}
+
+fn ok(bag: const ValidationBag&) -> bool {
+    return bag_ok(bag);
+}
+
+fn format_422_json(bag: const ValidationBag&, out: u8[>..]&) {
+    bag_format_422_json(bag, out);
+}
+
+// Functional rule combinators on `ValidationBag&` and `Patch<T>`
+fn check(bag: ValidationBag&, cond: bool, field: const u8[:], rule: const u8[:], message: const u8[:]) -> ValidationBag& {
+    if !cond { bag_add(bag, field, rule, message); }
+    return bag;
+}
+
+fn check_required(bag: ValidationBag&, val: const u8[:], field: const u8[:]) -> ValidationBag& {
+    if trim_fast(val).len == 0 { bag_add(bag, field, "required", "field is required"); }
+    return bag;
+}
+
+fn check_min_len(bag: ValidationBag&, val: const u8[:], min_n: i64, field: const u8[:]) -> ValidationBag& {
+    if val.len < min_n { bag_add(bag, field, "min_len", "value is too short"); }
+    return bag;
+}
+
+fn check_max_len(bag: ValidationBag&, val: const u8[:], max_n: i64, field: const u8[:]) -> ValidationBag& {
+    if val.len > max_n { bag_add(bag, field, "max_len", "value is too long"); }
+    return bag;
+}
+
+fn check_range(bag: ValidationBag&, val: i64, lo: i64, hi: i64, field: const u8[:]) -> ValidationBag& {
+    if val < lo || val > hi { bag_add(bag, field, "range", "value out of allowed range"); }
+    return bag;
+}
+
+fn check_email(bag: ValidationBag&, val: const u8[:], field: const u8[:]) -> ValidationBag& {
+    if val.len > 0 && !is_valid_email_fast(val) { bag_add(bag, field, "email", "invalid email address"); }
+    return bag;
+}
+
+fn check_slug(bag: ValidationBag&, val: const u8[:], field: const u8[:]) -> ValidationBag& {
+    if val.len > 0 && !is_valid_slug_fast(val) { bag_add(bag, field, "slug", "invalid slug"); }
+    return bag;
+}
+
+fn check_public_url(bag: ValidationBag&, val: const u8[:], field: const u8[:]) -> ValidationBag& {
+    if val.len > 0 && !is_safe_public_url(val) { bag_add(bag, field, "public_url", "URL must be a safe public http(s) URL"); }
+    return bag;
+}
+
+fn validate_dto<T>(bag: ValidationBag&, dto: const T&) -> ValidationBag& {
+    let _ = validate(dto, bag);
+    return bag;
+}
+
+fn to_error(bag: const ValidationBag&) -> kboot_ddd::DomainError {
+    if bag.errors.len == 0 { return kboot_ddd::ok_err(); }
+    return kboot_ddd::err_validation(bag.errors[0].field[..], bag.errors[0].message[..]);
+}
+
+fn is_present<T>(p: Patch<T>) -> bool { return patch_is_present(p); }
+fn is_null<T>(p: Patch<T>) -> bool { return patch_is_null(p); }
+fn is_missing<T>(p: Patch<T>) -> bool { return patch_is_missing(p); }
+
+fn unwrap_or<T>(p: Patch<T>, fallback: T) -> T {
+    return match p { Present pr => pr.value, _ => fallback };
+}
+
+fn if_present<T, F>(p: Patch<T>) {
+    match p { Present pr => F(pr.value), _ => {} }
+}
+
 // ---------------------------------------------------------------------------
 // Standalone Rule Validators (Including SSRF Public URL Guard)
 // ---------------------------------------------------------------------------
@@ -197,6 +279,8 @@ fn is_valid_email_trimmed(s: const u8[:]) -> bool {
     var at: i64 = -1;
     var dot_after_at = false;
     var prev_dot = false;
+    var label_len: i64 = 0;
+    var label_has_alpha = false;
     for i in n {
         let c = s[i];
         if c <= 32 || c >= 127 { return false; }
@@ -204,6 +288,8 @@ fn is_valid_email_trimmed(s: const u8[:]) -> bool {
             if at >= 0 || i == 0 || i == n - 1 || i > 64 || prev_dot { return false; }
             at = i;
             prev_dot = false;
+            label_len = 0;
+            label_has_alpha = false;
             continue;
         }
         let m = VAL_ASCII_MASK[c as i64];
@@ -217,20 +303,27 @@ fn is_valid_email_trimmed(s: const u8[:]) -> bool {
             }
         } else {
             if (m & 2) != 0 {
+                if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { label_has_alpha = true; }
+                label_len += 1;
+                if label_len > 63 { return false; }
                 prev_dot = false;
             } else if c == '.' {
-                if i == at + 1 || i == n - 1 || prev_dot { return false; }
+                if label_len == 0 || s[i - 1] == '-' || i == n - 1 { return false; }
                 dot_after_at = true;
+                label_len = 0;
+                label_has_alpha = false;
                 prev_dot = true;
             } else if c == '-' {
-                if i == at + 1 || i == n - 1 { return false; }
+                if label_len == 0 || i == n - 1 { return false; }
+                label_len += 1;
+                if label_len > 63 { return false; }
                 prev_dot = false;
             } else {
                 return false;
             }
         }
     }
-    return at > 0 && dot_after_at && (n - at - 1) <= 253;
+    return at > 0 && dot_after_at && label_len >= 2 && label_has_alpha && (n - at - 1) <= 253;
 }
 
 fn is_valid_slug_trimmed(s: const u8[:]) -> bool {
@@ -277,14 +370,22 @@ fn is_valid_alphanum_trimmed(s: const u8[:]) -> bool {
     return true;
 }
 
-fn is_valid_uuid(s: const u8[:]) -> bool { return is_valid_uuid_trimmed(trim_fast(s)); }
-fn is_valid_alphanum(s: const u8[:]) -> bool { return is_valid_alphanum_trimmed(trim_fast(s)); }
+fn is_valid_uuid(s: const u8[:]) -> bool {
+    if has_ctl_char(s) { return false; }
+    return is_valid_uuid_trimmed(trim_fast(s));
+}
+fn is_valid_alphanum(s: const u8[:]) -> bool {
+    if has_ctl_char(s) { return false; }
+    return is_valid_alphanum_trimmed(trim_fast(s));
+}
 
 fn is_valid_email_fast(s: const u8[:]) -> bool {
+    if has_ctl_char(s) { return false; }
     return is_valid_email_trimmed(trim_fast(s));
 }
 
 fn is_valid_slug_fast(s: const u8[:]) -> bool {
+    if has_ctl_char(s) { return false; }
     return is_valid_slug_trimmed(trim_fast(s));
 }
 
@@ -304,13 +405,32 @@ fn is_safe_public_url_slow(raw_host: const u8[:], needs_norm: bool, has_non_ip_c
     }
     let host = if needs_norm { hbuf[..hlen] } else { raw_host };
 
-    if host == "localhost" || ends_with(host, ".localhost") ||
+    if host == "localhost" || host == "localhost.localdomain" ||
+       ends_with(host, ".localhost") || ends_with(host, ".localhost.localdomain") ||
        ends_with(host, ".local") || ends_with(host, ".internal") ||
        ends_with(host, ".home.arpa") {
         return false;
     }
     if has_non_ip_char {
-        return find(host, ".") > 0 && find(host, "..") < 0;
+        if find(host, ".") <= 0 || find(host, "..") >= 0 { return false; }
+        // RFC 1035/1123: each label 1..63 chars, no leading/trailing '-', TLD >= 2 chars with >= 1 letter
+        var lbl_len: i64 = 0;
+        var lbl_has_alpha = false;
+        for i in host.len {
+            let c = host[i];
+            if c == '.' {
+                if lbl_len == 0 || host[i - 1] == '-' { return false; }
+                lbl_len = 0;
+                lbl_has_alpha = false;
+                continue;
+            }
+            if lbl_len == 0 && c == '-' { return false; }
+            if c >= 'a' && c <= 'z' { lbl_has_alpha = true; }
+            lbl_len += 1;
+            if lbl_len > 63 { return false; }
+        }
+        if lbl_len < 2 || !lbl_has_alpha || host[host.len - 1] == '-' { return false; }
+        return true;
     }
     if looks_like_obfuscated_ip(host) { return false; }
 
@@ -318,15 +438,37 @@ fn is_safe_public_url_slow(raw_host: const u8[:], needs_norm: bool, has_non_ip_c
     if parse_ipv4_octets(host, octs) {
         let a = octs[0];
         let b = octs[1];
+        let c = octs[2];
         if a == 0 || a == 10 || a == 127 || a >= 224 { return false; }
         if a == 100 && b >= 64 && b <= 127 { return false; }
         if a == 169 && b == 254 { return false; }
         if a == 172 && b >= 16 && b <= 31 { return false; }
         if a == 192 && b == 168 { return false; }
+        if a == 192 && b == 0 && (c == 0 || c == 2) { return false; }
+        if a == 192 && b == 88 && c == 99 { return false; }
         if a == 198 && (b == 18 || b == 19) { return false; }
+        if a == 198 && b == 51 && c == 100 { return false; }
+        if a == 203 && b == 0 && c == 113 { return false; }
         return true;
     }
-    return find(host, ".") > 0 && find(host, "..") < 0;
+    // Reject 2- and 3-part shorthand IPv4, 1-char TLDs, and invalid DNS labels
+    if find(host, ".") <= 0 || find(host, "..") >= 0 { return false; }
+    var lbl_len: i64 = 0;
+    var lbl_has_alpha = false;
+    for i in host.len {
+        let c = host[i];
+        if c == '.' {
+            if lbl_len == 0 || host[i - 1] == '-' { return false; }
+            lbl_len = 0;
+            lbl_has_alpha = false;
+            continue;
+        }
+        if lbl_len == 0 && c == '-' { return false; }
+        if c >= 'a' && c <= 'z' { lbl_has_alpha = true; }
+        lbl_len += 1;
+        if lbl_len > 63 { return false; }
+    }
+    return lbl_len >= 2 && lbl_has_alpha && host[host.len - 1] != '-';
 }
 
 // Hardened Pure-K SSRF URL guard: allows only http(s):// with public DNS/IPv4 hosts.
@@ -349,8 +491,10 @@ fn is_safe_public_url_fallback(s: const u8[:]) -> bool {
 
     for i in rest.len {
         let c = rest[i];
-        if c == '/' || c == '?' || c == '#' { auth_end = i; break; }
-        if c <= 32 || c >= 127 || c == '@' { return false; }
+        if c <= 32 || c >= 127 { return false; }
+        if auth_end < rest.len { continue; }
+        if c == '/' || c == '?' || c == '#' { auth_end = i; continue; }
+        if c == '@' { return false; }
         if colon >= 0 { continue; }
         if c == ':' { colon = i; continue; }
         if c >= 'a' && c <= 'z' {
@@ -380,6 +524,8 @@ fn is_safe_public_url_fallback(s: const u8[:]) -> bool {
     if raw_host[raw_host.len - 1] == '.' { needs_norm = true; }
     if colon >= 0 {
         let port_s = rest[colon + 1..auth_end];
+        if port_s.len == 0 { return false; }
+        for ch in port_s { if ch < '0' || ch > '9' { return false; } }
         let pv, okp = parse_int(port_s, 10);
         if !okp || pv < 1 || pv > 65535 { return false; }
     }
@@ -387,7 +533,13 @@ fn is_safe_public_url_fallback(s: const u8[:]) -> bool {
     return is_safe_public_url_slow(raw_host, needs_norm, has_non_ip_char);
 }
 
+fn has_ctl_char(s: const u8[:]) -> bool {
+    for c in s { if c <= 31 || c == 127 { return true; } }
+    return false;
+}
+
 fn is_safe_public_url(raw: const u8[:]) -> bool {
+    if has_ctl_char(raw) { return false; }
     return is_safe_public_url_trimmed(trim_fast(raw));
 }
 
@@ -429,28 +581,34 @@ fn validate<T>(input: const T&, bag: ValidationBag&) -> bool {
         if v < M.min || v > M.max { err_range(bag, Name, M.min, M.max); }
     }
     const for <Name, A, M> in decorated<Email, T> {
-        let v = trim_fast(input.A[..]);
-        if v.len > 0 && !is_valid_email_trimmed(v) { err_email(bag, Name); }
+        let raw = input.A[..];
+        let v = trim_fast(raw);
+        if (raw.len > 0 && has_ctl_char(raw)) || (v.len > 0 && !is_valid_email_trimmed(v)) { err_email(bag, Name); }
     }
     const for <Name, A, M> in decorated<Slug, T> {
-        let v = trim_fast(input.A[..]);
-        if v.len > 0 && !is_valid_slug_trimmed(v) { err_slug(bag, Name); }
+        let raw = input.A[..];
+        let v = trim_fast(raw);
+        if (raw.len > 0 && has_ctl_char(raw)) || (v.len > 0 && !is_valid_slug_trimmed(v)) { err_slug(bag, Name); }
     }
     const for <Name, A, M> in decorated<Uuid, T> {
-        let v = trim_fast(input.A[..]);
-        if v.len > 0 && !is_valid_uuid_trimmed(v) { err_uuid(bag, Name); }
+        let raw = input.A[..];
+        let v = trim_fast(raw);
+        if (raw.len > 0 && has_ctl_char(raw)) || (v.len > 0 && !is_valid_uuid_trimmed(v)) { err_uuid(bag, Name); }
     }
     const for <Name, A, M> in decorated<AlphaNum, T> {
-        let v = trim_fast(input.A[..]);
-        if v.len > 0 && !is_valid_alphanum_trimmed(v) { err_alphanum(bag, Name); }
+        let raw = input.A[..];
+        let v = trim_fast(raw);
+        if (raw.len > 0 && has_ctl_char(raw)) || (v.len > 0 && !is_valid_alphanum_trimmed(v)) { err_alphanum(bag, Name); }
     }
     const for <Name, A, M> in decorated<OneOf, T> {
-        let v = trim_fast(input.A[..]);
-        if v.len > 0 && !in_csv(v, M.csv) { err_one_of(bag, Name, M.csv); }
+        let raw = input.A[..];
+        let v = trim_fast(raw);
+        if (raw.len > 0 && has_ctl_char(raw)) || (v.len > 0 && !in_csv(v, M.csv)) { err_one_of(bag, Name, M.csv); }
     }
     const for <Name, A, M> in decorated<PublicUrl, T> {
-        let v = trim_fast(input.A[..]);
-        if v.len > 0 && !is_safe_public_url_trimmed(v) { err_public_url(bag, Name); }
+        let raw = input.A[..];
+        let v = trim_fast(raw);
+        if (raw.len > 0 && has_ctl_char(raw)) || (v.len > 0 && !is_safe_public_url_trimmed(v)) { err_public_url(bag, Name); }
     }
 
     return bag.errors.len == start_errs;
@@ -499,55 +657,236 @@ fn json_encode_val(out: u8[>..]&, v: bool) { json::format_bool(out, v); }
 fn json_encode_val(out: u8[>..]&, v: f64) { json::format_number(out, v); }
 fn json_encode_val(out: u8[>..]&, v: f32) { json::format_number(out, v); }
 fn json_encode_val(out: u8[>..]&, v: const u8[:]) { json::format_string(out, v); }
+fn json_encode_val(out: u8[>..]&, v: const u8[>..]&) { json::format_string(out, v[..]); }
 
-fn json_decode_val(r: json::Reader&, target: i64&) {
+fn json_decode_val(r: json::Reader&, target: i64&, ok: bool&) {
     if json::peek(r) == 'n' { json::skip(r); return; }
     target = json::read_int(r);
 }
-fn json_decode_val(r: json::Reader&, target: i32&) {
+fn json_decode_val(r: json::Reader&, target: i32&, ok: bool&) {
     if json::peek(r) == 'n' { json::skip(r); return; }
-    target = json::read_int(r) as! i32;
+    let v = json::read_int(r);
+    if v < -2147483648 || v > 2147483647 { ok = false; return; }
+    target = v as! i32;
 }
-fn json_decode_val(r: json::Reader&, target: u64&) {
+fn json_decode_val(r: json::Reader&, target: i16&, ok: bool&) {
     if json::peek(r) == 'n' { json::skip(r); return; }
-    target = json::read_int(r) as! u64;
+    let v = json::read_int(r);
+    if v < -32768 || v > 32767 { ok = false; return; }
+    target = v as! i16;
 }
-fn json_decode_val(r: json::Reader&, target: u32&) {
+fn json_decode_val(r: json::Reader&, target: i8&, ok: bool&) {
     if json::peek(r) == 'n' { json::skip(r); return; }
-    target = json::read_int(r) as! u32;
+    let v = json::read_int(r);
+    if v < -128 || v > 127 { ok = false; return; }
+    target = v as! i8;
 }
-fn json_decode_val(r: json::Reader&, target: bool&) {
+fn json_decode_val(r: json::Reader&, target: u64&, ok: bool&) {
     if json::peek(r) == 'n' { json::skip(r); return; }
-    target = json::read_bool(r);
+    let start_pos = r.pos;
+    json::skip(r);
+    if r.error.len > 0 { ok = false; return; }
+    let raw = trim(r.text[start_pos..r.pos]);
+    if raw.len == 0 { ok = false; return; }
+    for ch in raw { if ch < '0' || ch > '9' { ok = false; return; } }
+    let v, pok = parse_uint(raw, 10);
+    if !pok { ok = false; return; }
+    target = v;
 }
-fn json_decode_val(r: json::Reader&, target: f64&) {
+fn json_decode_val(r: json::Reader&, target: u32&, ok: bool&) {
     if json::peek(r) == 'n' { json::skip(r); return; }
-    target = json::read_number(r);
+    let v = json::read_int(r);
+    if v < 0 || v > 4294967295 { ok = false; return; }
+    target = v as! u32;
 }
-fn json_decode_val(r: json::Reader&, target: f32&) {
+fn json_decode_val(r: json::Reader&, target: u16&, ok: bool&) {
     if json::peek(r) == 'n' { json::skip(r); return; }
-    target = json::read_number(r) as f32;
+    let v = json::read_int(r);
+    if v < 0 || v > 65535 { ok = false; return; }
+    target = v as! u16;
 }
-fn json_decode_val(r: json::Reader&, target: u8[>..]&) {
+fn json_decode_val(r: json::Reader&, target: u8&, ok: bool&) {
+    if json::peek(r) == 'n' { json::skip(r); return; }
+    let v = json::read_int(r);
+    if v < 0 || v > 255 { ok = false; return; }
+    target = v as! u8;
+}
+fn is_valid_utf8_strict(s: const u8[:]) -> bool {
+    var i: i64 = 0;
+    while i < s.len {
+        let b0 = s[i];
+        if b0 < 0x80 {
+            i += 1;
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 1 >= s.len || (s[i + 1] & 0xC0) != 0x80 { return false; }
+            i += 2;
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            if i + 2 >= s.len { return false; }
+            let b1 = s[i + 1]; let b2 = s[i + 2];
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return false; }
+            if b0 == 0xE0 && b1 < 0xA0 { return false; }
+            if b0 == 0xED && b1 >= 0xA0 { return false; } // Reject UTF-16 surrogates U+D800..U+DFFF
+            i += 3;
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            if i + 3 >= s.len { return false; }
+            let b1 = s[i + 1]; let b2 = s[i + 2]; let b3 = s[i + 3];
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return false; }
+            if b0 == 0xF0 && b1 < 0x90 { return false; }
+            if b0 == 0xF4 && b1 > 0x8F { return false; }
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn json_decode_val(r: json::Reader&, target: bool&, ok: bool&) {
+    if json::peek(r) == 'n' { json::skip(r); return; }
+    let v = json::read_bool(r);
+    if r.error.len > 0 { ok = false; return; }
+    target = v;
+}
+fn json_decode_val(r: json::Reader&, target: f64&, ok: bool&) {
+    if json::peek(r) == 'n' { json::skip(r); return; }
+    let v = json::read_number(r);
+    if r.error.len > 0 || v != v || (v - v) != 0.0 { ok = false; return; }
+    target = v;
+}
+fn json_decode_val(r: json::Reader&, target: f32&, ok: bool&) {
+    if json::peek(r) == 'n' { json::skip(r); return; }
+    let v = json::read_number(r);
+    if r.error.len > 0 || v != v || (v - v) != 0.0 { ok = false; return; }
+    let vf = v as f32;
+    if vf != vf || (vf - vf) != 0.0 { ok = false; return; }
+    target = vf;
+}
+fn json_decode_val(r: json::Reader&, target: u8[>..]&, ok: bool&) {
     if json::peek(r) == 'n' { json::skip(r); return; }
     var tmp: u8[>..] = [];
     let s = json::read_string(r, tmp);
+    if r.error.len > 0 || !is_valid_utf8_strict(s) { ok = false; return; }
     target.clear();
     target.append(s);
 }
-// Generic overload for ANY fixed-capacity inline string field `u8[..N]` (bounds-safe truncation).
-fn json_decode_val<S>(r: json::Reader&, target: S&) {
+// Generic overload for ANY fixed-capacity inline string field `u8[..N]` (rejects silent truncation & invalid UTF-8).
+fn json_decode_val<S>(r: json::Reader&, target: S&, ok: bool&) {
     if json::peek(r) == 'n' { json::skip(r); return; }
     var tmp: u8[>..] = [];
     let s = json::read_string(r, tmp);
+    if r.error.len > 0 || !is_valid_utf8_strict(s) || (target.cap > 0 && s.len > target.cap) {
+        ok = false;
+        return;
+    }
     target.clear();
-    let lim = if target.cap > 0 && s.len > target.cap { target.cap } else { s.len };
-    target.append(s[..lim]);
+    target.append(s);
+}
+
+fn json_schema_type_name(v: i64) -> const u8[:] { let _ = v; return "integer"; }
+fn json_schema_type_name(v: i32) -> const u8[:] { let _ = v; return "integer"; }
+fn json_schema_type_name(v: i16) -> const u8[:] { let _ = v; return "integer"; }
+fn json_schema_type_name(v: i8) -> const u8[:] { let _ = v; return "integer"; }
+fn json_schema_type_name(v: u64) -> const u8[:] { let _ = v; return "integer"; }
+fn json_schema_type_name(v: u32) -> const u8[:] { let _ = v; return "integer"; }
+fn json_schema_type_name(v: u16) -> const u8[:] { let _ = v; return "integer"; }
+fn json_schema_type_name(v: u8) -> const u8[:] { let _ = v; return "integer"; }
+fn json_schema_type_name(v: f64) -> const u8[:] { let _ = v; return "number"; }
+fn json_schema_type_name(v: f32) -> const u8[:] { let _ = v; return "number"; }
+fn json_schema_type_name(v: bool) -> const u8[:] { let _ = v; return "boolean"; }
+fn json_schema_type_name(v: const u8[:]) -> const u8[:] { let _ = v; return "string"; }
+fn json_schema_type_name(v: const u8[>..]&) -> const u8[:] { let _ = v; return "string"; }
+
+fn append_csv_json_enum(csv: const u8[:], out: u8[>..]&) {
+    out.push('[');
+    var pos: i64 = 0;
+    var cnt: i64 = 0;
+    while pos <= csv.len {
+        let comma = find(csv[pos..], ",");
+        let end = if comma < 0 { csv.len } else { pos + comma };
+        let tok = trim(csv[pos..end]);
+        if tok.len > 0 {
+            if cnt > 0 { out.push(','); }
+            json::format_string(out, tok);
+            cnt += 1;
+        }
+        if comma < 0 { break; }
+        pos = end + 1;
+    }
+    out.push(']');
+}
+
+// Derive a JSON Schema 2020-12 / OpenAPI 3.1.0 object schema for ANY K struct at compile time.
+// Honors `@JsonName`, omits `@JsonIgnore`/`@Sensitive`, and maps `@Required`/`@MinLen`/`@MaxLen`/`@Range`/`@Email`/`@Uuid`/`@PublicUrl`/`@OneOf`.
+fn json_schema<T>(sample: const T&, out: u8[>..]&) {
+    out.append("{\"type\":\"object\",\"properties\":{");
+    var pcount: i64 = 0;
+    const for <N, A> in fields<T> {
+        var omit = false;
+        const for <IN, IA, IM> in decorated<JsonIgnore, T> { const if IN == N { omit = true; } }
+        const for <SN, SA, SM> in decorated<Sensitive, T> { const if SN == N { omit = true; } }
+        if !omit {
+            if pcount > 0 { out.push(','); }
+            var key: const u8[:] = N;
+            const for <JN, JA, JM> in decorated<JsonName, T> { const if JN == N { key = JM.name; } }
+            json::format_string(out, key);
+            out.append(":{\"type\":");
+            json::format_string(out, json_schema_type_name(sample.A));
+            const for <MN, MA, MM> in decorated<MinLen, T> {
+                const if MN == N { out.append(",\"minLength\":"); json::format_int(out, MM.n); }
+            }
+            const for <XN, XA, XM> in decorated<MaxLen, T> {
+                const if XN == N { out.append(",\"maxLength\":"); json::format_int(out, XM.n); }
+            }
+            const for <RN, RA, RM> in decorated<Range, T> {
+                const if RN == N {
+                    out.append(",\"minimum\":"); json::format_int(out, RM.min);
+                    out.append(",\"maximum\":"); json::format_int(out, RM.max);
+                }
+            }
+            const for <EN, EA, EM> in decorated<Email, T> {
+                const if EN == N { out.append(",\"format\":\"email\""); }
+            }
+            const for <UN, UA, UM> in decorated<Uuid, T> {
+                const if UN == N { out.append(",\"format\":\"uuid\""); }
+            }
+            const for <PN, PA, PM> in decorated<PublicUrl, T> {
+                const if PN == N { out.append(",\"format\":\"uri\""); }
+            }
+            const for <ON, OA, OM> in decorated<OneOf, T> {
+                const if ON == N { out.append(",\"enum\":"); append_csv_json_enum(OM.csv, out); }
+            }
+            out.push('}');
+            pcount += 1;
+        }
+    }
+    out.push('}');
+    var req_buf: u8[>..] = [];
+    var rcount: i64 = 0;
+    const for <N, A> in fields<T> {
+        var omit = false;
+        const for <IN, IA, IM> in decorated<JsonIgnore, T> { const if IN == N { omit = true; } }
+        const for <SN, SA, SM> in decorated<Sensitive, T> { const if SN == N { omit = true; } }
+        var is_req = false;
+        const for <QN, QA, QM> in decorated<Required, T> { const if QN == N { is_req = true; } }
+        if !omit && is_req {
+            if rcount > 0 { req_buf.push(','); }
+            var key: const u8[:] = N;
+            const for <JN, JA, JM> in decorated<JsonName, T> { const if JN == N { key = JM.name; } }
+            json::format_string(req_buf, key);
+            rcount += 1;
+        }
+    }
+    if rcount > 0 {
+        out.append(",\"required\":[");
+        out.append(req_buf[..]);
+        out.push(']');
+    }
+    out.push('}');
 }
 
 // Serialize any flat K struct to JSON at compile time (zero per-field key copies).
 // Honors `@JsonName("alias")`, omits `@JsonIgnore` and `@Sensitive` fields automatically.
-fn to_json<T>(val: T, out: u8[>..]&) {
+fn to_json<T>(val: const T&, out: u8[>..]&) {
     out.push('{');
     var count: i64 = 0;
     const for <N, A> in fields<T> {
@@ -574,26 +913,44 @@ fn to_json<T>(val: T, out: u8[>..]&) {
 }
 
 // Deserialize a JSON object directly into struct `target` in one streaming pass.
-// Matches either exact K field name or `@JsonName` alias; ignores unknown keys.
+// Matches either exact K field name or `@JsonName` alias; skips `@JsonIgnore` and unknown keys;
+// rejects trailing garbage, integer wrap/overflow, and fixed-capacity string truncation.
 fn from_json<T>(src: const u8[:], target: T&) -> bool {
-    let trimmed = trim(src);
-    if trimmed.len == 0 || trimmed[0] != '{' { return false; }
-    var r = json::reader(trimmed);
+    if src.len == 0 { return false; }
+    var r = json::reader(src);
+    if json::peek(r) != '{' { return false; }
+    var tmp = target;
+    var decode_ok = true;
     json::each_member(r) { key =>
-        var matched = false;
-        const for <N, A> in fields<T> {
-            var alias: const u8[:] = N;
-            const for <JN, JA, JM> in decorated<JsonName, T> {
-                const if JN == N { alias = JM.name; }
+        if !decode_ok || find(key, "\\") >= 0 {
+            decode_ok = false;
+            json::skip(r);
+        } else {
+            var matched = false;
+            const for <N, A> in fields<T> {
+                var ignored = false;
+                const for <IN, IA, IM> in decorated<JsonIgnore, T> {
+                    const if IN == N { ignored = true; }
+                }
+                if !ignored {
+                    var alias: const u8[:] = N;
+                    const for <JN, JA, JM> in decorated<JsonName, T> {
+                        const if JN == N { alias = JM.name; }
+                    }
+                    if !matched && key == alias {
+                        json_decode_val(r, tmp.A, decode_ok);
+                        matched = true;
+                    }
+                }
             }
-            if !matched && (key == N || key == alias) {
-                json_decode_val(r, target.A);
-                matched = true;
-            }
+            if !matched { json::skip(r); }
         }
-        if !matched { json::skip(r); }
     }
-    return r.error.len == 0;
+    if json::finish(r) && decode_ok {
+        target = tmp;
+        return true;
+    }
+    return false;
 }
 
 // One-step DTO binding + compile-time field validation.
@@ -640,13 +997,59 @@ fn kv_assign_val(raw: const u8[:], target: i64&) -> bool {
 }
 fn kv_assign_val(raw: const u8[:], target: i32&) -> bool {
     let v, ok = parse_int(trim(raw), 10);
-    if ok { target = v as! i32; }
-    return ok;
+    if ok && v >= -2147483648 && v <= 2147483647 { target = v as! i32; return true; }
+    return false;
+}
+fn kv_assign_val(raw: const u8[:], target: i16&) -> bool {
+    let v, ok = parse_int(trim(raw), 10);
+    if ok && v >= -32768 && v <= 32767 { target = v as! i16; return true; }
+    return false;
+}
+fn kv_assign_val(raw: const u8[:], target: i8&) -> bool {
+    let v, ok = parse_int(trim(raw), 10);
+    if ok && v >= -128 && v <= 127 { target = v as! i8; return true; }
+    return false;
 }
 fn kv_assign_val(raw: const u8[:], target: u64&) -> bool {
-    let v, ok = parse_int(trim(raw), 10);
-    if ok && v >= 0 { target = v as! u64; return true; }
+    let t = trim(raw);
+    if t.len == 0 || t[0] == '+' || t[0] == '-' { return false; }
+    let v, ok = parse_uint(t, 10);
+    if ok { target = v; return true; }
     return false;
+}
+fn kv_assign_val(raw: const u8[:], target: u32&) -> bool {
+    let v, ok = parse_int(trim(raw), 10);
+    if ok && v >= 0 && v <= 4294967295 { target = v as! u32; return true; }
+    return false;
+}
+fn kv_assign_val(raw: const u8[:], target: u16&) -> bool {
+    let v, ok = parse_int(trim(raw), 10);
+    if ok && v >= 0 && v <= 65535 { target = v as! u16; return true; }
+    return false;
+}
+fn kv_assign_val(raw: const u8[:], target: u8&) -> bool {
+    let v, ok = parse_int(trim(raw), 10);
+    if ok && v >= 0 && v <= 255 { target = v as! u8; return true; }
+    return false;
+}
+fn kv_assign_val(raw: const u8[:], target: f64&) -> bool {
+    let t = trim(raw);
+    if t.len == 0 { return false; }
+    var r = json::reader(t);
+    let v = json::read_number(r);
+    if json::finish(r) && v == v && (v - v) == 0.0 { target = v; return true; }
+    return false;
+}
+fn kv_assign_val(raw: const u8[:], target: f32&) -> bool {
+    let t = trim(raw);
+    if t.len == 0 { return false; }
+    var r = json::reader(t);
+    let v = json::read_number(r);
+    if !json::finish(r) || v != v || (v - v) != 0.0 { return false; }
+    let vf = v as f32;
+    if vf != vf || (vf - vf) != 0.0 { return false; }
+    target = vf;
+    return true;
 }
 fn kv_assign_val(raw: const u8[:], target: bool&) -> bool {
     let t = trim(raw);
@@ -655,20 +1058,24 @@ fn kv_assign_val(raw: const u8[:], target: bool&) -> bool {
     return false;
 }
 fn kv_assign_val(raw: const u8[:], target: u8[>..]&) -> bool {
+    if !is_valid_utf8_strict(raw) { return false; }
     target.clear();
     target.append(raw);
     return true;
 }
 fn kv_assign_val<S>(raw: const u8[:], target: S&) -> bool {
+    if !is_valid_utf8_strict(raw) || (target.cap > 0 && raw.len > target.cap) { return false; }
     target.clear();
-    let lim = if target.cap > 0 && raw.len > target.cap { target.cap } else { raw.len };
-    target.append(raw[..lim]);
+    target.append(raw);
     return true;
 }
 
-// Parse URL query string or `application/x-www-form-urlencoded` body into any flat struct T.
-fn from_urlencoded<T>(src: const u8[:], target: T&) -> i64 {
+// Parse URL query string or form body into struct T, reporting both matched count and whether any matched field failed to decode.
+// Transactional: stages into a local copy so `target` is never partially mutated if any matched field fails to decode.
+fn from_urlencoded_checked<T>(src: const u8[:], target: T&) -> i64, bool {
+    var tmp = target;
     var matched_total: i64 = 0;
+    var all_ok = true;
     var pos: i64 = 0;
     while pos < src.len {
         let amp = find(src[pos..], "&");
@@ -682,18 +1089,32 @@ fn from_urlencoded<T>(src: const u8[:], target: T&) -> i64 {
             form_url_decode(part[eq + 1..], v);
             var hit = false;
             const for <N, A> in fields<T> {
-                var alias: const u8[:] = N;
-                const for <JN, JA, JM> in decorated<JsonName, T> {
-                    const if JN == N { alias = JM.name; }
+                var ignored = false;
+                const for <IN, IA, IM> in decorated<JsonIgnore, T> {
+                    const if IN == N { ignored = true; }
                 }
-                if !hit && (k[..] == N || k[..] == alias) {
-                    if kv_assign_val(v[..], target.A) { matched_total += 1; }
-                    hit = true;
+                if !ignored {
+                    var alias: const u8[:] = N;
+                    const for <JN, JA, JM> in decorated<JsonName, T> {
+                        const if JN == N { alias = JM.name; }
+                    }
+                    if !hit && k[..] == alias {
+                        if kv_assign_val(v[..], tmp.A) { matched_total += 1; }
+                        else { all_ok = false; }
+                        hit = true;
+                    }
                 }
             }
         }
         if amp < 0 { break; }
         pos = end + 1;
     }
-    return matched_total;
+    if all_ok { target = tmp; }
+    return matched_total, all_ok;
+}
+
+// Parse URL query string or `application/x-www-form-urlencoded` body into any flat struct T.
+fn from_urlencoded<T>(src: const u8[:], target: T&) -> i64 {
+    let n, _ = from_urlencoded_checked(src, target);
+    return n;
 }
