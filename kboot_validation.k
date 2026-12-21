@@ -273,17 +273,17 @@ let VAL_ASCII_MASK: u8[128] = [
     3,3,3,3,3,3,3,3,3,3,3,0,0,0,0,0,
 ];
 
-fn is_valid_email_trimmed(s: const u8[:]) -> bool {
+checkfree fn is_valid_email_trimmed(s: const u8[:]) -> bool {
     let n = s.len;
-    if n < 3 || n > 254 { return false; }
+    guard n >= 3 && n <= 254 else { return false; }
     var at: i64 = -1;
     var dot_after_at = false;
     var prev_dot = false;
     var label_len: i64 = 0;
     var label_has_alpha = false;
-    for i in n {
+    for i in 0..n {
         let c = s[i];
-        if c <= 32 || c >= 127 { return false; }
+        guard c > 32 && c < 127 else { return false; }
         if c == '@' {
             if at >= 0 || i == 0 || i == n - 1 || i > 64 || prev_dot { return false; }
             at = i;
@@ -308,7 +308,7 @@ fn is_valid_email_trimmed(s: const u8[:]) -> bool {
                 if label_len > 63 { return false; }
                 prev_dot = false;
             } else if c == '.' {
-                if label_len == 0 || s[i - 1] == '-' || i == n - 1 { return false; }
+                if label_len == 0 || i == 0 || s[i - 1] == '-' || i == n - 1 { return false; }
                 dot_after_at = true;
                 label_len = 0;
                 label_has_alpha = false;
@@ -326,17 +326,17 @@ fn is_valid_email_trimmed(s: const u8[:]) -> bool {
     return at > 0 && dot_after_at && label_len >= 2 && label_has_alpha && (n - at - 1) <= 253;
 }
 
-fn is_valid_slug_trimmed(s: const u8[:]) -> bool {
+checkfree fn is_valid_slug_trimmed(s: const u8[:]) -> bool {
     let n = s.len;
-    if n == 0 || n > 128 { return false; }
+    guard n > 0 && n <= 128 else { return false; }
     let c0 = s[0];
     let c1 = s[n - 1];
-    if c0 >= 128 || c1 >= 128 { return false; }
+    guard c0 < 128 && c1 < 128 else { return false; }
     if (VAL_ASCII_MASK[c0 as i64] & 1) == 0 || (VAL_ASCII_MASK[c1 as i64] & 1) == 0 { return false; }
     var prev_dash = false;
-    for i in n {
+    for i in 0..n {
         let c = s[i];
-        if c >= 128 { return false; }
+        guard c < 128 else { return false; }
         if (VAL_ASCII_MASK[c as i64] & 1) != 0 {
             prev_dash = false;
         } else if c == '-' {
@@ -349,9 +349,9 @@ fn is_valid_slug_trimmed(s: const u8[:]) -> bool {
     return true;
 }
 
-fn is_valid_uuid_trimmed(s: const u8[:]) -> bool {
-    if s.len != 36 { return false; }
-    for i in 36 {
+checkfree fn is_valid_uuid_trimmed(s: const u8[:]) -> bool {
+    guard s.len == 36 else { return false; }
+    for i in 0..36 {
         let c = s[i];
         if i == 8 || i == 13 || i == 18 || i == 23 {
             if c != '-' { return false; }
@@ -362,9 +362,10 @@ fn is_valid_uuid_trimmed(s: const u8[:]) -> bool {
     return true;
 }
 
-fn is_valid_alphanum_trimmed(s: const u8[:]) -> bool {
-    if s.len == 0 { return false; }
-    for c in s {
+checkfree fn is_valid_alphanum_trimmed(s: const u8[:]) -> bool {
+    guard s.len > 0 else { return false; }
+    for i in 0..s.len {
+        let c = s[i];
         if c >= 128 || (VAL_ASCII_MASK[c as i64] & 2) == 0 { return false; }
     }
     return true;
