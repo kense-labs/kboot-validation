@@ -199,6 +199,9 @@ fn main() {
     let n_url, ok_url = kboot_validation::from_urlencoded_checked(form_ok, sc_url);
     assert(ok_url && n_url == 12);
     assert(sc_url.a_i8 == -5 && sc_url.a_u64 == 12 && !sc_url.a_bool);
+    var direct_url = AllScalarsDto { .. };
+    assert(kboot_validation::from_urlencoded("a_i64=17&a_bool=on", direct_url) == 2);
+    assert(direct_url.a_i64 == 17 && direct_url.a_bool);
     let _, bad_url = kboot_validation::from_urlencoded_checked("a_i8=999&a_i16=99999&a_i32=99999999999&a_i64=bad&a_u8=999&a_u16=99999&a_u32=99999999999&a_u64=bad&a_f32=NaN&a_bool=maybe", sc_url);
     assert(!bad_url);
 
